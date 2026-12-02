@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>SurrealEngine WebAssembly Testbench</title>
+	<style>
+		#logging {
+			position: fixed;
+			z-index: 10000;
+			top: 8px;
+			right: 8px;
+			padding: 8px 12px;
+			border: 1px solid #333;
+			border-radius: 4px;
+			background: #fff;
+			color: #111;
+			font: 600 14px sans-serif;
+		}
+	</style>
+</head>
+<body>
+	<h1>SurrealEngine WebAssembly Testbench</h1>
+	<p id="status">Waiting for the engine loader...</p>
+	<p id="stats">Runtime stats: waiting</p>
+	<canvas id="canvas" width="640" height="480" tabindex="0" style="width: min(100%, 960px); height: auto;"></canvas>
+
+	<h2>Milestones</h2>
+	<button id="clear" type="button">Clear output</button>
+	<button id="logging" type="button" aria-pressed="false">Pause logging</button>
+	<button id="download" type="button">Download diagnostics</button>
+	<pre id="milestones"></pre>
+
+	<h2>Live JavaScript and engine output</h2>
+	<pre id="console"></pre>
+
+	<script>
+	(() => {
+		const startedAt = performance.now();
+		const statusElement = document.getElementById("status");
+		const statsElement = document.getElementById("stats");
+		const milestonesElement = document.getElementById("milestones");
+		const consoleElement = document.getElementById("console");
+		const canvas = document.getElementById("canvas");
+		const maxOutputLength = 250000;
+		let loggingEnabled = true;
+		let runtimeInitialized = false;
+		let engineScriptLoaded = false;
+		let engineStatusOverride = null;
+		const requestedResources = new Set();
+
+		function setEngineStatus(text) {
+			engineStatusOverride = text;
+			statusElement.textContent = text;
+		}
+
+		function timestamp() {
+			return `${((performance.now() - startedAt) / 1000).toFixed(1)}s`;
+		}
+
+		function appendOutput(element, level, message) {
+			if (!loggingEnabled) return;
+			const line = `[${timestamp()}] [${level}] ${message}\n`;
+			element.textContent += line;
+			if (element.textContent.length > maxOutputLength) {
+				element.textContent = element.textContent.slice(-maxOutputLength);
+			}
+			element.scrollTop = element.scrollHeight;
+		}
+
+		function milestone(message) {
+			appendOutput(milestonesElement, "milestone", message);
+		}
+
+		function engineOutput(level, values) {
+			const formatted = values.map(value => {
+				if (typeof value === "string") return value;
+				if (value instanceof Error) return `${value.name}: ${value.message}\n${value.stack || ""}`;
+				try {
+					return JSON.stringify(value) ?? String(value);
+				} catch {
+					return String(value);
+				}
+			});
+			appendOutput(consoleElement, level, formatted.join(" "));
+		}
+
+		milestone("Testbench page initialized");
+		milestone("Configured startup map DM-Tempest (UT engine version 436)");
+		statusElement.textContent = "Loading engine JavaScript...";
+
+		const originalFetch = window.fetch.bind(window);
+		window.fetch = async (...args) => {
+			const requestUrl = args[0] instanceof Request ? args[0].url : String(args[0]);
+			const resource = requestUrl.split("/").pop().split("?")[0];
+			if (resource === "SurrealEngine.data" || resource === "SurrealEngine.wasm") {
+				requestedResources.add(resource);
+				statusElement.textContent = `Requesting ${resource}...`;
+				milestone(`Request started: ${resource}`);
+			}
+			try {
+				const response = await originalFetch(...args);
+				if (resource === "SurrealEngine.data" || resource === "SurrealEngine.wasm") {
+					const size = response.headers.get("Content-Length");
+					milestone(`${resource} response: HTTP ${response.status}${size ? `, ${size} bytes` : ""}`);
+					if (!response.ok) {
+						statusElement.textContent = `Failed to load ${resource}: HTTP ${response.status}`;
+					}
+				}
+				return response;
+			} catch (error) {
+				if (resource === "SurrealEngine.data" || resource === "SurrealEngine.wasm") {
+					statusElement.textContent = `Network error loading ${resource}`;
+					engineOutput("fetch-error", [error]);
+				}
+				throw error;
+			}
+		};
+
+		for (const method of ["log", "warn", "error"]) {
+			const original = console[method].bind(console);
+			console[method] = (...values) => {
+				if (!loggingEnabled) return;
+				original(...values);
+				engineOutput(`js-${method}`, values);
+			};
+		}
+
+		window.addEventListener("error", event => {
+			engineOutput("window-error", [
+				event.message,
+				event.filename,
+				`${event.lineno}:${event.colno}`
+			]);
+			setEngineStatus(`Engine error: ${event.message}`);
+		});
+		window.addEventListener("unhandledrejection", event => {
+			engineOutput("unhandled-rejection", [event.reason]);
+			setEngineStatus("Engine failed: unhandled promise rejection (see diagnostics)");
+		});
+		window.addEventListener("load", () => milestone("Browser load event fired"));
+		canvas.addEventListener("webglcontextcreationerror", event => {
+			engineOutput("webgl-error", [event.statusMessage || "Context creation failed"]);
+		});
+		canvas.addEventListener("webglcontextlost", event => {
+			event.preventDefault();
+			milestone("WebGL context lost");
+		});
+		canvas.addEventListener("webglcontextrestored", () => {
+			milestone("WebGL context restored");
+		});
+		canvas.addEventListener("click", () => {
+			canvas.focus();
+			milestone("Canvas focused; keyboard input should be routed to the engine");
+		});
+		canvas.addEventListener("keydown", event => {
+			engineOutput("input", [`keydown ${event.code}`]);
+		});
+
+		document.getElementById("clear").addEventListener("click", () => {
+			milestonesElement.textContent = "";
+			consoleElement.textContent = "";
+			milestone("Output cleared");
+		});
+		document.getElementById("logging").addEventListener("click", event => {
+			loggingEnabled = !loggingEnabled;
+			event.currentTarget.textContent = loggingEnabled ? "Pause logging" : "Resume logging";
+			event.currentTarget.setAttribute("aria-pressed", String(!loggingEnabled));
+		});
+		document.getElementById("download").addEventListener("click", () => {
+			const report = [
+				"SurrealEngine WebAssembly diagnostics",
+				`Captured: ${new Date().toISOString()}`,
+				`Status: ${statusElement.textContent}`,
+				`Stats: ${statsElement.textContent}`,
+				"",
+				"Milestones:",
+				milestonesElement.textContent,
+				"Console:",
+				consoleElement.textContent
+			].join("\n");
+			const url = URL.createObjectURL(new Blob([report], { type: "text/plain" }));
+			const link = document.createElement("a");
+			link.href = url;
+			link.download = "surrealengine-diagnostics.txt";
+			link.click();
+			URL.revokeObjectURL(url);
+		});
+
+		const Module = window.Module = {
+			arguments: ["--engineversion=436", "--noentrymap", "--url=DM-Tempest"],
+			canvas,
+			locateFile: (path, prefix) => {
+				const url = `${prefix || ""}${path}`;
+				milestone(`Emscripten locating resource: ${url}`);
+				return `${url}?v=${Date.now()}`;
+			},
+			print: (...values) => {
+				engineOutput("stdout", values);
+				const message = values.join(" ");
+				if (message.includes("GameApp main")) {
+					milestone("C++ GameApp::main entered");
+				}
+				if (message.includes("Engine::RUN::POSTOPEN_WINDOW")) {
+					milestone("SDL/WebGL window and render device initialized");
+				}
+				if (message.includes("Engine loop started")) {
+					setEngineStatus("Engine loop running; waiting for its first frame");
+					milestone("Engine game loop started");
+				}
+				if (message.includes("First WebGL frame presented")) {
+					setEngineStatus("First WebGL frame presented");
+					milestone("First WebGL frame presented");
+				}
+			},
+			printErr: (...values) => engineOutput("stderr", values),
+			setStatus: text => {
+				if (engineStatusOverride) {
+					return;
+				}
+				statusElement.textContent = text || "Engine loader ready";
+				if (text) {
+					const progress = text.match(/(\d+)\/(\d+)/);
+					if (progress) {
+						const loaded = Number(progress[1]);
+						const total = Number(progress[2]);
+						statusElement.textContent =
+							`Downloading engine/game data: ${(loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MiB`;
+					}
+				}
+			},
+			monitorRunDependencies: remaining => {
+				statusElement.textContent = remaining
+					? `Preparing runtime (${remaining} dependencies remaining)`
+					: "Runtime dependencies ready";
+				if (remaining === 0) {
+					milestone("Emscripten runtime dependencies ready");
+				}
+			},
+			preRun: [() => milestone("Emscripten preRun: virtual filesystem setup")],
+			onRuntimeInitialized: () => {
+				runtimeInitialized = true;
+				statusElement.textContent = "WebAssembly runtime initialized; starting engine";
+				milestone("WebAssembly runtime initialized");
+				milestone(`Canvas backing size: ${canvas.width}x${canvas.height}`);
+				try {
+					const fileExists = path => {
+						try {
+							Module.FS.stat(path);
+							return true;
+						} catch {
+							return false;
+						}
+					};
+					const mapFound = fileExists("/UnrealTournament/Maps/DM-Tempest.unr");
+					const engineResourcesFound = fileExists("/SurrealEngine.pk3");
+					milestone(`UT startup map ${mapFound ? "found" : "MISSING"} in virtual filesystem`);
+					milestone(`Engine resource archive ${engineResourcesFound ? "found" : "MISSING"} in virtual filesystem`);
+				} catch (error) {
+					engineOutput("filesystem-check", [error]);
+				}
+			},
+			onAbort: reason => {
+				setEngineStatus(`Engine aborted: ${reason}`);
+				milestone(`Emscripten abort: ${reason}`);
+			},
+			onExit: status => {
+				setEngineStatus(`Engine exited with status ${status}`);
+				milestone(`Engine exit status ${status}`);
+			}
+		};
+
+		setTimeout(() => {
+			if (!engineScriptLoaded) {
+				statusElement.textContent = "Engine JavaScript has not finished loading";
+				milestone("Engine JS load is still pending after 10 seconds");
+			} else if (!runtimeInitialized && requestedResources.size === 0) {
+				statusElement.textContent = "Loader ran, but has not requested the .data or .wasm files";
+				milestone("No engine data or WebAssembly request observed after 10 seconds");
+			} else if (!runtimeInitialized) {
+				const pending = ["SurrealEngine.data", "SurrealEngine.wasm"]
+					.filter(name => !requestedResources.has(name));
+				statusElement.textContent = pending.length
+					? `Still initializing; not yet requested: ${pending.join(", ")}`
+					: "Still initializing WebAssembly (see diagnostics for resource responses)";
+				milestone("Still waiting for WebAssembly initialization after 10 seconds");
+			}
+		}, 10000);
+
+		setInterval(() => {
+			const jsHeap = performance.memory ? performance.memory.usedJSHeapSize : 0;
+			statsElement.textContent = jsHeap
+				? `Runtime stats: JS heap ${(jsHeap / 1048576).toFixed(1)} MiB (Wasm heap not exposed)`
+				: "Runtime stats: browser memory metrics unavailable (Wasm heap not exposed)";
+		}, 5000);
+
+		const engineScript = document.createElement("script");
+		engineScript.src = `SurrealEngine.js?v=${Date.now()}`;
+		engineScript.onload = () => {
+			engineScriptLoaded = true;
+			milestone("SurrealEngine.js loaded and evaluated");
+			if (!runtimeInitialized && requestedResources.size === 0) {
+				statusElement.textContent = "Engine JavaScript loaded; waiting for game data and WebAssembly";
+			}
+		};
+		engineScript.onerror = event => {
+			statusElement.textContent = "Failed to load SurrealEngine.js";
+			milestone("ERROR: SurrealEngine.js failed to load or execute");
+			engineOutput("script-error", [event]);
+		};
+		milestone("Requesting SurrealEngine.js");
+		document.body.appendChild(engineScript);
+	})();
+	</script>
+</body>
+</html>
