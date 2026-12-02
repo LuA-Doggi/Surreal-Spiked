@@ -9,9 +9,9 @@ Right now it runs engine, load code, UnrealScript runtime works, OpenGL ES 2.0 /
 
 Prototype online demo of Unreal Tournament 99 demo: https://demensdeum.com/demos/SurrealEngine/ (not affilated with this fork)
 
-# Surreal Engine
+# Surreal-Spiked Engine
 
-The goal of this project is to reimplement enough of the original Unreal Engine to make the Unreal Tournament (UT99) maps playable.
+The goal of this project is to reimplement enough of the original Unreal Engine to make the Unreal Tournament (UT99) maps playable, through linux, windows, and Webassembly.
 
 ![facingworlds](https://user-images.githubusercontent.com/5136903/125014285-afc65580-e06d-11eb-80c0-0a1992a7d0ff.jpg)
 
